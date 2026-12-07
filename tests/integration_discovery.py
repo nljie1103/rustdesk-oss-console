@@ -70,7 +70,7 @@ def run():
                     listener.bind(("127.0.0.1",0)); web_port=listener.getsockname()[1]
                 installed=False
                 try:
-                    subprocess.run(["bash","deploy/install-local.sh","--port",str(web_port),"--hbbs",b,"--hbbr",r,"--id-server","rd.example.com","--relay-server","rd.example.com"],input="integration-only-password-123\n",text=True,check=True,timeout=35)
+                    subprocess.run(["bash","deploy/install-local.sh","--port",str(web_port),"--hbbs",b,"--hbbr",r,"--id-server","rd.example.com","--relay-server","rd.example.com"],input="integration-only-password-123\n",text=True,check=True,timeout=35,cwd=os.environ.get("RD_TEST_FROM") or None)
                     installed=True
                     auth=base64.b64encode(b"admin:integration-only-password-123").decode()
                     req=urllib.request.Request(f"http://127.0.0.1:{web_port}/",headers={"Authorization":"Basic "+auth})
@@ -84,6 +84,19 @@ def run():
                     else: raise AssertionError("web service not ready")
                     assert "复制安装命令" in page
                     assert "rd.example.com:34116" in page and "rd.example.com:44317" in page
+                    if os.environ.get("RD_TEST_FROM"):
+                        # Legacy version is installed from a separate trusted
+                        # checkout. Verify metadata and credentials survive.
+                        import sqlite3
+                        from contextlib import closing
+                        with closing(sqlite3.connect("/var/lib/rustdesk-oss-console/state/state.sqlite3")) as db,db:
+                            db.execute("INSERT INTO metadata VALUES('876543210','preserved','upgrade test')")
+                        result=subprocess.run(["python3","-m","console.ops","upgrade"],check=True,capture_output=True,text=True,timeout=90)
+                        assert "已升级" in result.stdout
+                        assert Path("/opt/rustdesk-oss-console/VERSION").read_text().strip()=="0.4.0"
+                        with closing(sqlite3.connect("/var/lib/rustdesk-oss-console/state/state.sqlite3")) as db:
+                            assert db.execute("SELECT name FROM metadata WHERE id='876543210'").fetchone()==("preserved",)
+                        print("PASS v0.3.0 → v0.4.0 in-place upgrade and metadata preservation",flush=True)
                     saved=json.loads(Path("/etc/rustdesk-oss-console/connection.json").read_text())
                     assert saved["db"]==c["db"]
                     ident="876543210"
@@ -99,6 +112,23 @@ def run():
                         time.sleep(.25)
                     else: raise AssertionError("test device did not register")
                     subprocess.run(["systemctl","start","rd-oss-console-export.service"],check=True)
+                    # No browser request triggers the monitor. Inspect the
+                    # background state DB before fetching the page.
+                    import sqlite3
+                    from contextlib import closing
+                    deadline=time.monotonic()+30
+                    while time.monotonic()<deadline:
+                        with closing(sqlite3.connect("/var/lib/rustdesk-oss-console/state/state.sqlite3")) as state_db:
+                            row=state_db.execute("SELECT online FROM inventory WHERE id=?",(ident,)).fetchone()
+                        if row==(1,):
+                            break
+                        # Keep isolated synthetic device heartbeat alive.
+                        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+                            sock.settimeout(2)
+                            sock.sendto(protocol.field(6,protocol.field(1,ident.encode())),("127.0.0.1",34116))
+                            sock.recvfrom(4096)
+                        time.sleep(.5)
+                    else: raise AssertionError("unattended monitor did not discover device")
                     with urllib.request.urlopen(req,timeout=5) as response:
                         page=response.read().decode()
                     assert ident in page and "● 在线" in page
@@ -113,6 +143,33 @@ def run():
                     else: raise AssertionError("device not shown after web restart")
 
                     assert subprocess.run(["runuser","-u","rdconsole","--","test","-r",str(directory/"id_ed25519")]).returncode!=0
+                    def ops(*args,stdin=None):
+                        return subprocess.run(["python3","-m","console.ops",*args],input=stdin,text=True,capture_output=True,check=True,timeout=35).stdout
+                    assert "active" in ops("status")
+                    target=Path(ops("backup").strip())
+                    assert (target/"connection.json").exists() and (target/"state.sqlite3").exists()
+                    assert not (target/"password").exists()
+                    with closing(sqlite3.connect(target/"state.sqlite3")) as db:
+                        assert db.execute("SELECT count(*) FROM inventory").fetchone()[0]>=1
+                    ops("reconnect","--hbbs",b,"--hbbr",r,"--id-server","next.example.com:34116","--relay-server","next.example.com:44317")
+                    with urllib.request.urlopen(req,timeout=5) as response:
+                        page=response.read().decode()
+                    assert "next.example.com:34116" in page
+                    ops("password",stdin="new-integration-pass-123\nnew-integration-pass-123\n")
+                    try:
+                        urllib.request.urlopen(req,timeout=3)
+                    except urllib.error.HTTPError as e:
+                        assert e.code==401
+                    else: raise AssertionError("old password accepted")
+                    token=base64.b64encode(b"admin:new-integration-pass-123").decode()
+                    req=urllib.request.Request(f"http://127.0.0.1:{web_port}/",headers={"Authorization":"Basic "+token})
+                    ops("stop")
+                    assert subprocess.run(["systemctl","is-active","--quiet","rd-oss-console.service"]).returncode!=0
+                    ops("start")
+                    with urllib.request.urlopen(req,timeout=5) as response:
+                        assert response.status==200
+                    print("PASS console backup, same-key reconnect, password reset, stop/start",flush=True)
+
                     print("PASS systemd install, generic connection config, authenticated web, new device online, restart, non-root private key isolation",flush=True)
                 finally:
                     if installed:

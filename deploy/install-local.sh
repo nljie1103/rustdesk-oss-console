@@ -68,6 +68,7 @@ useradd --system --user-group --no-create-home --shell /usr/sbin/nologin rdconso
 created=1
 install -d -m 755 "$app"
 install -d -m 755 "$app/console" "$app/console/static"
+install -m 644 "$root/VERSION" "$app/VERSION"
 for f in "$root"/console/*.py; do install -m 644 "$f" "$app/console/"; done
 for f in "$root"/console/static/*; do install -m 644 "$f" "$app/console/static/"; done
 install -d -m 750 -o root -g rdconsole "$base" "$base/bridge" "$etc"
