@@ -2,6 +2,9 @@
 import argparse
 import base64
 import binascii
+import csv
+import io
+import json
 import getpass
 import hmac
 import os
@@ -12,12 +15,13 @@ from pathlib import Path
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import sqlite3
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs, urlencode
 
 from .data import devices, profile, PAGE_SIZE
 from .protocol import online
 from .enrollment import command
 from .state import State
+from .monitor import Monitor, MAX_DEVICES
 
 CSS = """
 *{box-sizing:border-box}body{font:15px system-ui,sans-serif;margin:0;background:#f1f5f9;color:#172033}
@@ -27,11 +31,11 @@ h1{font-size:26px;margin:0}h2{font-size:18px}p{color:#475569;line-height:1.6}.su
 .tile,section{background:white;border:1px solid #dbe3ec;border-radius:12px;padding:18px}.tile b{display:block;font-size:28px;margin-top:8px}
 .table{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}th,td{text-align:left;padding:13px 10px;border-bottom:1px solid #e2e8f0}
 th{font-size:13px;color:#526378}a{color:#2156a1}a.btn{display:inline-block;background:#234e8c;color:white;padding:10px 15px;border-radius:8px;text-decoration:none}
-.online{color:#157344}.offline{color:#64748b}.unknown{color:#9a6100}.note{font-size:13px}.nav{display:flex;gap:18px;margin-top:16px}section+section{margin-top:18px}textarea,input{font:inherit;padding:8px;border:1px solid #b6c5d7;border-radius:6px;max-width:100%}textarea{width:100%;font:12px monospace}button{cursor:pointer;padding:7px 12px;border:1px solid #b6c5d7;border-radius:6px;background:white}details{max-width:300px;white-space:normal}form{display:grid;gap:6px}
+.online{color:#157344}.offline{color:#64748b}.unknown{color:#9a6100}.note{font-size:13px}.nav{display:flex;gap:18px;margin-top:16px}section+section{margin-top:18px}textarea,input{font:inherit;padding:8px;border:1px solid #b6c5d7;border-radius:6px;max-width:100%}textarea{width:100%;font:12px monospace}button{cursor:pointer;padding:7px 12px;border:1px solid #b6c5d7;border-radius:6px;background:white}details{max-width:300px;white-space:normal}form{display:grid;gap:6px}.filter{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0}.filter select{padding:8px;border:1px solid #b6c5d7;border-radius:6px;background:white}.warning{color:#9a6100}
 """
 
 
-def render(total, rows, page, has_profile, enrollment=None, csrf="", history=()):
+def render(total, rows, page, has_profile, enrollment=None, csrf="", history=(), view=None, query="", status="all"):
     counts = {True: 0, False: 0, None: 0}
     for row in rows:
         counts[row["online"]] += 1
@@ -48,9 +52,27 @@ def render(total, rows, page, has_profile, enrollment=None, csrf="", history=())
                         '<button type="submit">保存</button></form></details>')
         body.append(f'<tr><td>{ident}</td><td>{escape(row.get("name","") or "—")}{metadata}</td><td class="{css}">● {label}</td>'
                     f'<td>{escape(row["ip"] or "—")}</td><td>{escape(row["created"])}</td><td>{escape(row.get("checked","") or "—")}</td></tr>')
-    nav = (f'<a href="/?page={page-1}">上一页</a>' if page > 1 else "")
-    if page * PAGE_SIZE < total and page < 10000:
-        nav += f'<a href="/?page={page+1}">下一页</a>'
+    def page_url(p):
+        return "/?"+escape(urlencode({"page":p,"q":query,"status":status}),quote=True)
+    filtered=view["filtered"] if view else total
+    nav = (f'<a href="{page_url(page-1)}">上一页</a>' if page > 1 else "")
+    if page * PAGE_SIZE < filtered and page < 10000:
+        nav += f'<a href="{page_url(page+1)}">下一页</a>'
+    prefix="本页"
+    health=""
+    filters=""
+    if view is not None:
+        prefix="全部"
+        counts={True:view["counts"]["online"],False:view["counts"]["offline"],None:view["counts"]["unknown"]}
+        label=escape(view["error"] or "后台监控正常")
+        checked=escape(view["completed"] or "尚未完成")
+        health=f'<p class="{"warning" if view["error"] else "online"}">{label} · 最近完整扫描：{checked}</p>'
+        options="".join(f'<option value="{v}" {"selected" if v==status else ""}>{t}</option>' for v,t in (("all","全部状态"),("online","在线"),("offline","离线"),("unknown","未知")))
+        csv_url="/devices.csv?"+escape(urlencode({"q":query,"status":status}),quote=True)
+        filters=(f'<form class="filter" method="get" action="/"><input name="q" maxlength="200" value="{escape(query,quote=True)}" placeholder="搜索 ID、名称、备注、IP">'
+                 f'<select name="status">{options}</select><button>搜索</button><a href="/">清除</a><a href="{csv_url}">导出筛选结果 CSV</a></form>'
+                 f'<p class="note">符合条件：{filtered} 台</p>')
+
     download = '<a class="btn" href="/client.toml">下载客户端配置</a>' if has_profile else ""
     setup = ""
     if enrollment:
@@ -65,14 +87,14 @@ def render(total, rows, page, has_profile, enrollment=None, csrf="", history=())
         entries = "".join(f'<tr><td>{escape(i)}</td><td>{"在线" if st else "离线"}</td><td>{escape(t)}</td></tr>' for i,st,t in history)
         history_html = f'<section><h2>最近状态观察记录</h2><p>仅记录已观测的状态变化，不代表精确上下线时刻。</p><div class="table"><table><thead><tr><th>ID</th><th>状态</th><th>观察时间 UTC</th></tr></thead><tbody>{entries}</tbody></table></div></section>'
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RustDesk OSS Console</title><script src="/app.js" defer></script><style>{CSS}</style></head>
-<body><main><header><div><div class="sub">九流 · RUSTDESK OSS CONSOLE</div><h1>设备管理</h1></div><a class="btn" href="/?page={page}">刷新状态</a>{download}</header>
-<div class="stats"><div class="tile">注册设备总数<b>{total}</b></div><div class="tile">本页在线<b class="online">{counts[True]}</b></div><div class="tile">本页离线<b>{counts[False]}</b></div><div class="tile">本页状态未知<b class="unknown">{counts[None]}</b></div></div>
-<section><h2>设备列表 · 第 {page} 页</h2><p class="note">在线表示 hbbs 当前仍收到设备注册信号，不表示正在远程控制。IP 为数据库保存的地址。查询失败显示未知。</p>
+<body><main><header><div><div class="sub">九流 · RUSTDESK OSS CONSOLE</div><h1>设备管理</h1></div><a class="btn" href="{page_url(page)}">刷新状态</a>{download}</header>
+<div class="stats"><div class="tile">注册设备总数<b>{total}</b></div><div class="tile">{prefix}在线<b class="online">{counts[True]}</b></div><div class="tile">{prefix}离线<b>{counts[False]}</b></div><div class="tile">{prefix}状态未知<b class="unknown">{counts[None]}</b></div></div>
+{health}<section><h2>设备列表 · 第 {page} 页</h2>{filters}<p class="note">在线表示 hbbs 当前仍收到设备注册信号，不表示正在远程控制。IP 为数据库保存的地址。查询失败显示未知。</p>
 <div class="table"><table><thead><tr><th>设备 ID</th><th>名称 / 备注</th><th>在线状态</th><th>最后记录 IP</th><th>注册时间（UTC）</th><th>最近检查（UTC）</th></tr></thead><tbody>{''.join(body) or '<tr><td colspan="6">本页没有设备</td></tr>'}</tbody></table></div><div class="nav">{nav}</div></section>
 {setup}{history_html}<p class="note">开发预览 · 只读 OSS 数据库 · 不提供官方 Pro API · 不保存远控密码</p></main></body></html>"""
 
 
-def handler(database, hbbs_port, password, client_toml=None, state=None, snapshot_max_age=0, query_host="127.0.0.1", nat_port=None):
+def handler(database, hbbs_port, password, client_toml=None, state=None, snapshot_max_age=0, query_host="127.0.0.1", nat_port=None, monitored=False):
     csrf = secrets.token_urlsafe(32)
     enrollment = command(client_toml) if client_toml and state else None
     expected = ("admin:" + password).encode()
@@ -128,6 +150,36 @@ def handler(database, hbbs_port, password, client_toml=None, state=None, snapsho
                 self.send(200, client_toml, "application/toml; charset=utf-8",
                           (("Content-Disposition", 'attachment; filename="RustDesk2.toml"'),))
                 return
+            if monitored and state and url.path in ("/","/api/devices","/devices.csv"):
+                try:
+                    params=parse_qs(url.query,max_num_fields=8)
+                    page=int(params.get("page",["1"])[0])
+                    query=params.get("q",[""])[0]
+                    status=params.get("status",["all"])[0]
+                    size=MAX_DEVICES if url.path=="/devices.csv" else PAGE_SIZE
+                    view=state.view(1 if url.path=="/devices.csv" else page,query,status,page_size=size)
+                    if url.path=="/api/devices":
+                        self.send(200,json.dumps(view,ensure_ascii=False),"application/json; charset=utf-8")
+                    elif url.path=="/devices.csv":
+                        stream=io.StringIO()
+                        writer=csv.writer(stream)
+                        writer.writerow(["ID","名称","备注","在线状态","最后记录 IP","注册时间 UTC","最近确认 UTC"])
+                        def cell(value):
+                            text=str(value)
+                            if text.lstrip().startswith(("=","+","-","@")) or text.startswith(("\t","\r","\n")):
+                                return "'"+text
+                            return text
+                        for row in view["rows"]:
+                            label={True:"在线",False:"离线",None:"未知"}[row["online"]]
+                            writer.writerow([cell(row["id"]),cell(row["name"]),cell(row["note"]),label,cell(row["ip"]),cell(row["created"]),cell(row["checked"])])
+                        self.send(200,"\ufeff"+stream.getvalue(),"text/csv; charset=utf-8",(("Content-Disposition",'attachment; filename="rustdesk-devices.csv"'),))
+                    else:
+                        self.send(200,render(view["counts"]["total"],view["rows"],page,client_toml is not None,enrollment,csrf,state.history(),view,query,status),"text/html; charset=utf-8")
+                except ValueError:
+                    self.send(400,"无效搜索或页码")
+                except sqlite3.Error:
+                    self.send(503,"监控数据库不可用")
+                return
             if url.path != "/":
                 self.send(404, "未找到")
                 return
@@ -171,6 +223,9 @@ def handler(database, hbbs_port, password, client_toml=None, state=None, snapsho
                 form = parse_qs(self.rfile.read(length).decode(), keep_blank_values=True, max_num_fields=4)
                 if not hmac.compare_digest(form.get("csrf",[""])[0],csrf):
                     self.send(403, "请求验证失败")
+                    return
+                if monitored and not state.contains(form["id"][0]):
+                    self.send(404,"未找到设备")
                     return
                 state.annotate(form["id"][0],form["name"][0],form["note"][0])
             except (ValueError, KeyError, UnicodeError):
@@ -223,9 +278,16 @@ def main():
     if not 12 <= len(password) <= 256 or "\n" in password or "\r" in password:
         parser.error("password must contain 12–256 characters on one line")
     state = State(args.state)
-    with HTTPServer(("127.0.0.1", args.port), handler(args.db, args.hbbs_port, password, client_toml, state, args.snapshot_max_age, args.query_host, args.nat_port)) as server:
-        print(f"本地控制台：http://127.0.0.1:{args.port}（用户名 admin）", flush=True)
-        server.serve_forever()
+    monitor=Monitor(args.db,state,args.query_host,args.hbbs_port,args.nat_port,args.snapshot_max_age)
+    # Invalidate observations from a previous process until this one scans.
+    state.monitor_error("等待首次后台检查")
+    with HTTPServer(("127.0.0.1", args.port), handler(args.db, args.hbbs_port, password, client_toml, state, args.snapshot_max_age, args.query_host, args.nat_port, monitored=True)) as server:
+        monitor.start()
+        try:
+            print(f"本地控制台：http://127.0.0.1:{args.port}（用户名 admin）", flush=True)
+            server.serve_forever()
+        finally:
+            monitor.stop()
 
 
 if __name__ == "__main__":

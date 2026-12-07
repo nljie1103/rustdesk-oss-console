@@ -22,17 +22,18 @@ def devices(path, page=1):
         total = db.execute("SELECT count(*) FROM peer").fetchone()[0]
         rows = db.execute("SELECT id, created_at, info FROM peer ORDER BY id LIMIT ? OFFSET ?",
                           (PAGE_SIZE, (page-1)*PAGE_SIZE)).fetchall()
-    result = []
-    for ident, created, raw in rows:
-        address = ""
-        try:
-            # This is the persisted registration address, not a live connection.
-            obj = json.loads(raw) if len(raw) <= 8192 else {}
-            address = str(ipaddress.ip_address(obj.get("ip", "")))
-        except (ValueError, TypeError, AttributeError):
-            pass
-        result.append({"id": str(ident), "created": str(created), "ip": address})
-    return total, result
+    return total, [parse_peer(*row) for row in rows]
+
+
+def parse_peer(ident, created, raw):
+    address = ""
+    try:
+        # This is the persisted registration address, not a live connection.
+        obj = json.loads(raw) if len(raw) <= 8192 else {}
+        address = str(ipaddress.ip_address(obj.get("ip", "")))
+    except (ValueError, TypeError, AttributeError):
+        pass
+    return {"id": str(ident), "created": str(created), "ip": address}
 
 
 def endpoint(value):

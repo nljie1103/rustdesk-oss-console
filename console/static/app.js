@@ -14,6 +14,6 @@ if (copy && cmd) copy.addEventListener("click", async () => {
 // Do not interrupt editing or copying. Refresh only when the visible tab is idle.
 setInterval(() => {
     if (document.hidden || document.querySelector("details[open]") ||
-        ["INPUT","TEXTAREA"].includes(document.activeElement?.tagName)) return;
+        ["INPUT","TEXTAREA","SELECT"].includes(document.activeElement?.tagName)) return;
     location.reload();
 }, 15000);
