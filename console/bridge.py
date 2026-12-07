@@ -1,6 +1,7 @@
 """Export only the public device columns from a live OSS database."""
 import argparse
 import contextlib
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -15,7 +16,10 @@ def export(source, destination, gid=None):
         raise ValueError("export directory must be owned by exporter and not writable by other users")
     if destination.is_symlink():
         raise ValueError("refusing symlink destination")
-    source = Path(source).resolve(strict=True)
+    source = Path(source)
+    if source.is_symlink() or not stat.S_ISREG(source.stat().st_mode):
+        raise ValueError("source database must be a regular file")
+    source = source.resolve(strict=True)
     if source == destination.resolve():
         raise ValueError("source and destination must differ")
     fd, tmp = tempfile.mkstemp(prefix=".peers-",dir=parent)
@@ -46,7 +50,9 @@ def export(source, destination, gid=None):
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument("--source",required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--source")
+    source.add_argument("--source-config")
     parser.add_argument("--output",required=True)
     parser.add_argument("--group")
     args=parser.parse_args()
@@ -54,7 +60,16 @@ def main():
     if args.group:
         import grp
         gid=grp.getgrnam(args.group).gr_gid
-    export(args.source,args.output,gid)
+    path=args.source
+    if args.source_config:
+        config=Path(args.source_config)
+        st=config.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode & 0o077:
+            parser.error("source config must be a private regular file owned by exporter")
+        path=json.loads(config.read_text())["db"]
+        if not Path(path).is_absolute() or Path(path).resolve(strict=True)!=Path(path):
+            parser.error("database path changed; rerun discovery")
+    export(path,args.output,gid)
 
 if __name__=="__main__":
     main()

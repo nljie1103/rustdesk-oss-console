@@ -1,5 +1,6 @@
 """Minimal read-only OnlineRequest codec, based on upstream protocol definitions."""
 import socket
+import ipaddress
 import time
 
 MAX_FRAME = 65536
@@ -99,19 +100,22 @@ def decode_online(data, count):
     return [bool(bitmap[i//8] & (1 << (7-i%8))) for i in range(count)]
 
 
-def online(ids, host="127.0.0.1", port=21116):
+def online(ids, host="127.0.0.1", port=21116, nat_port=None):
     if not ids:
         return []
     if len(ids) > MAX_IDS or any(not 0 < len(i.encode("utf-8")) <= 100 for i in ids):
         raise ValueError("invalid peer batch")
     request = field(23, field(1, b"000000000") + b"".join(field(2, i.encode()) for i in ids))
     deadline = time.monotonic() + 4
-    # This is intentionally local-only. The operator can expose an authorized
-    # local port using a separate tunnel. No browser-supplied network target.
-    if host != "127.0.0.1":
-        raise ValueError("only local hbbs is supported")
-    # OnlineRequest is served by the NAT listener (ID port minus one).
-    with socket.create_connection((host, port-1), timeout=2) as sock:
+    # Only a configured local IPv4 is allowed; never accept a network target
+    # supplied by the web browser. Native/host-network hbbs needs non-loopback.
+    host = str(ipaddress.IPv4Address(host))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as check:
+        check.bind((host, 0))
+    nat_port = port-1 if nat_port is None else nat_port
+    if not 1 <= nat_port <= 65535:
+        raise ValueError("invalid NAT listener port")
+    with socket.create_connection((host, nat_port), timeout=2) as sock:
         sock.settimeout(max(.001, deadline-time.monotonic()))
         sock.sendall(frame(request))
         return decode_online(response(sock, deadline), len(ids))

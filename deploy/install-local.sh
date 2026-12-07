@@ -1,40 +1,40 @@
 #!/usr/bin/env bash
-# Install from a trusted checkout on the same host as an HDM-managed OSS server.
+# Install from a trusted checkout alongside any supported official OSS server.
 set -euo pipefail
 umask 077
 [[ $EUID == 0 ]] || { echo '请使用 sudo bash deploy/install-local.sh'; exit 1; }
-[[ $(cat /proc/1/comm) == systemd ]] || { echo '需要 systemd'; exit 1; }
 command -v python3 >/dev/null
 python3 -c 'import sys; assert sys.version_info >= (3,11)'
-exec 9>/run/lock/rd-oss-console-install.lock
-flock -n 9 || { echo "控制台安装已在运行"; exit 1; }
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-src=/var/lib/hdm/rustdesk-server
 app=/opt/rustdesk-oss-console
 base=/var/lib/rustdesk-oss-console
 etc=/etc/rustdesk-oss-console
-port=${1:-8080}
+port=8080
+if [[ ${1:-} =~ ^[0-9]+$ ]]; then port=$1; shift; fi
+if [[ ${1:-} == --port ]]; then
+  [[ $# -ge 2 ]] || { echo '缺少控制台端口'; exit 1; }
+  port=$2; shift 2
+fi
 [[ $port =~ ^[0-9]{4,5}$ ]] && ((10#$port>=1025 && 10#$port<=65535)) || { echo '端口无效'; exit 1; }
 port=$((10#$port))
+# List only; no writes and no system service changes.
+if [[ ${1:-} == --discover ]]; then
+  shift
+  cd "$root"
+  exec python3 -m console.discovery --list "$@"
+fi
+[[ $(cat /proc/1/comm) == systemd ]] || { echo '需要 systemd'; exit 1; }
+exec 9>/run/lock/rd-oss-console-install.lock
+flock -n 9 || { echo "控制台安装已在运行"; exit 1; }
 # Deliberately fail on preexisting install rather than overwrite credentials.
 for p in "$app" "$base" "$etc" /etc/systemd/system/rd-oss-console.service /etc/systemd/system/rd-oss-console-export.service /etc/systemd/system/rd-oss-console-export.timer; do
   [[ ! -e $p && ! -L $p ]] || { echo "已有路径 $p，停止以免覆盖"; exit 1; }
 done
-[[ -f "$src/config.json" && -f "$src/data/db_v2.sqlite3" && -f "$src/data/id_ed25519.pub" ]] || { echo '未找到 HDM 服务端配置或数据库'; exit 1; }
-# Verify actual persisted public endpoints; never read the private key.
-mapfile -t cfg < <(python3 - "$src" "$root" <<'PY'
-import sys,json
-from pathlib import Path
-sys.path.insert(0,sys.argv[2])
-from console.data import profile
-base=Path(sys.argv[1]); c=json.loads((base/"config.json").read_text())
-host=c["host"]; p=c["port"]; relay=c.get("relay_port",p+1)
-key=(base/"data/id_ed25519.pub").read_text().strip()
-profile(f"{host}:{p}",f"{host}:{relay}",key)
-print(p);print(f"{host}:{p}");print(f"{host}:{relay}");print(key)
-PY
-)
-[[ ${#cfg[@]} == 4 ]] || { echo '服务端配置无效'; exit 1; }
+# No HDM-specific configuration, paths or names. Capture only validated,
+# public connection information from local Docker inspection or manual input.
+cfg_json=$(cd "$root" && python3 -m console.discovery "$@") || exit $?
+mapfile -t cfg < <(printf '%s' "$cfg_json" | python3 -c 'import json,sys; c=json.load(sys.stdin); print(c["query_host"]); print(c["nat_port"]); print(c["id_server"]); print(c["relay_server"]); print(c["public_key"])')
+[[ ${#cfg[@]} == 5 ]] || { echo '服务端配置无效'; exit 1; }
 python3 - "$port" <<'PY'
 import socket,sys
 with socket.socket() as s: s.bind(("127.0.0.1",int(sys.argv[1])))
@@ -74,18 +74,21 @@ install -d -m 750 -o root -g rdconsole "$base" "$base/bridge" "$etc"
 install -d -m 700 -o rdconsole -g rdconsole "$base/state"
 printf '%s\n' "$password" > "$etc/password"
 chown root:rdconsole "$etc/password"; chmod 640 "$etc/password"; unset password
+printf '%s\n' "$cfg_json" > "$etc/connection.json"
+chmod 600 "$etc/connection.json"
+unset cfg_json
 cat > /etc/systemd/system/rd-oss-console-export.service <<EOF
 [Unit]
 Description=RustDesk OSS Console read-only device export
 [Service]
 Type=oneshot
 WorkingDirectory=$app
-ExecStart=/usr/bin/python3 -m console.bridge --source $src/data/db_v2.sqlite3 --output $base/bridge/peers.sqlite3 --group rdconsole
+ExecStart=/usr/bin/python3 -m console.bridge --source-config $etc/connection.json --output $base/bridge/peers.sqlite3 --group rdconsole
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
+ProtectHome=read-only
+PrivateTmp=no
 ReadWritePaths=$base/bridge
 EOF
 cat > /etc/systemd/system/rd-oss-console-export.timer <<'EOF'
@@ -106,7 +109,7 @@ After=network.target rd-oss-console-export.service
 User=rdconsole
 Group=rdconsole
 WorkingDirectory=$app
-ExecStart=/usr/bin/python3 -m console.web --db $base/bridge/peers.sqlite3 --state $base/state/state.sqlite3 --snapshot-max-age 60 --hbbs-port ${cfg[0]} --port $port --id-server ${cfg[1]} --relay-server ${cfg[2]} --public-key ${cfg[3]} --password-file $etc/password
+ExecStart=/usr/bin/python3 -m console.web --db $base/bridge/peers.sqlite3 --state $base/state/state.sqlite3 --snapshot-max-age 60 --query-host ${cfg[0]} --nat-port ${cfg[1]} --port $port --id-server ${cfg[2]} --relay-server ${cfg[3]} --public-key ${cfg[4]} --password-file $etc/password
 Restart=on-failure
 UMask=0077
 NoNewPrivileges=yes

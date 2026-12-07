@@ -72,7 +72,7 @@ def render(total, rows, page, has_profile, enrollment=None, csrf="", history=())
 {setup}{history_html}<p class="note">开发预览 · 只读 OSS 数据库 · 不提供官方 Pro API · 不保存远控密码</p></main></body></html>"""
 
 
-def handler(database, hbbs_port, password, client_toml=None, state=None, snapshot_max_age=0):
+def handler(database, hbbs_port, password, client_toml=None, state=None, snapshot_max_age=0, query_host="127.0.0.1", nat_port=None):
     csrf = secrets.token_urlsafe(32)
     enrollment = command(client_toml) if client_toml and state else None
     expected = ("admin:" + password).encode()
@@ -144,7 +144,7 @@ def handler(database, hbbs_port, password, client_toml=None, state=None, snapsho
                 self.send(503, "无法读取设备数据库，请检查路径、权限及版本兼容性")
                 return
             try:
-                states = online([row["id"] for row in rows], port=hbbs_port)
+                states = online([row["id"] for row in rows], host=query_host, port=hbbs_port, nat_port=nat_port)
             except (OSError, ValueError):
                 states = [None] * len(rows)
             for row, observed in zip(rows, states):
@@ -195,12 +195,14 @@ def main():
     parser.add_argument("--snapshot-max-age", type=int, default=0)
     parser.add_argument("--state", default=str(Path.home()/".local/state/rustdesk-oss-console/state.sqlite3"))
     parser.add_argument("--hbbs-port", type=int, default=21116)
+    parser.add_argument("--query-host", default="127.0.0.1")
+    parser.add_argument("--nat-port", type=int)
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--id-server")
     parser.add_argument("--relay-server")
     parser.add_argument("--public-key")
     args = parser.parse_args()
-    if not all(1025 <= p <= 65535 for p in (args.hbbs_port, args.port)) or args.snapshot_max_age < 0:
+    if not all(1025 <= p <= 65535 for p in (args.hbbs_port, args.port)) or args.snapshot_max_age < 0 or (args.nat_port is not None and not 1 <= args.nat_port <= 65535):
         parser.error("invalid port")
     config = [args.id_server, args.relay_server, args.public_key]
     if any(config) and not all(config):
@@ -221,7 +223,7 @@ def main():
     if not 12 <= len(password) <= 256 or "\n" in password or "\r" in password:
         parser.error("password must contain 12–256 characters on one line")
     state = State(args.state)
-    with HTTPServer(("127.0.0.1", args.port), handler(args.db, args.hbbs_port, password, client_toml, state, args.snapshot_max_age)) as server:
+    with HTTPServer(("127.0.0.1", args.port), handler(args.db, args.hbbs_port, password, client_toml, state, args.snapshot_max_age, args.query_host, args.nat_port)) as server:
         print(f"本地控制台：http://127.0.0.1:{args.port}（用户名 admin）", flush=True)
         server.serve_forever()
 
