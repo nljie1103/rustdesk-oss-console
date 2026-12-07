@@ -45,6 +45,12 @@ def run():
                     total,rows = data.devices(d/"db_v2.sqlite3")
                     if total and protocol.online(["111222333",ident,"111222334"],port=port) == [False,True,False]:
                         assert any(r["id"] == ident for r in rows)
+                        # Exercise the exact client-side online-verification code
+                        # against the real server, not a fake HTTP callback.
+                        source=Path("console/static/enroll.sh").read_text()
+                        code=source.split("<<'PY'\n",1)[1].split("\nPY\n",1)[0]
+                        result=subprocess.run(["python3","-c",code,f"127.0.0.1:{port}",ident],capture_output=True,text=True,timeout=10,check=True)
+                        assert "服务器已报告该设备在线" in result.stdout
                         break
                     time.sleep(.2)
                 else:
