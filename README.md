@@ -6,7 +6,7 @@
 
 不修改官方 hbbs / hbbr，不依赖 Pro 授权。
 
-[![Version](https://img.shields.io/badge/Version-0.4.0-2473d1?style=for-the-badge)](VERSION)
+[![Version](https://img.shields.io/badge/Version-0.5.0-2473d1?style=for-the-badge)](VERSION)
 
 **开发预览 · 只读设备数据 · 自建服务端预配置**
 
@@ -124,6 +124,9 @@ python3 -m console.web --db /path/to/readable/db_v2.sqlite3 \
 | logs | 查看最近系统服务日志 |
 | start / stop / restart | 启动、临时停止、重启控制台和数据导出（不修改开机启用状态） |
 | backup | 备份控制台配置、状态数据库与版本 |
+| restore 备份目录 | 恢复同一服务端的设备备注与观测历史，重新检查在线状态 |
+| proxy 域名 / proxy off | 启用或关闭指定 HTTPS 反向代理域名，生成 Nginx 配置示例 |
+| uninstall | 卸载控制台，归档数据，不修改官方 OSS 服务 |
 | password | 交互式修改控制台管理员密码，失败尝试恢复 |
 | reconnect | 重新运行通用发现，校验公钥一致后更新接入配置 |
 | upgrade | 从可信的更高版本完整源码升级，升级前备份，失败尝试回滚 |
@@ -135,7 +138,36 @@ sudo python3 -m console.ops reconnect --id-server rd.example.com --relay-server 
 sudo python3 -m console.ops upgrade
 ~~~
 
-备份目录 /var/lib/rustdesk-oss-console/backups/，不包含管理员密码、RustDesk 私钥或 RustDesk 原始数据库。备份仍有设备信息，请妥善保管。升级支持从 v0.3.0 原地迁移；旧安装没有应用 VERSION 文件时按 v0.3.0 处理。升级会短暂停止控制台服务，保留接入配置和已有设备备注；已有官方 ID/中继服务不受影响。恢复备份、彻底卸载和更换不同公钥的服务端尚需管理员单独操作。
+备份目录 /var/lib/rustdesk-oss-console/backups/，不包含管理员密码、RustDesk 私钥或 RustDesk 原始数据库。备份仍有设备信息，请妥善保管。升级支持从 v0.3.0 原地迁移；旧安装没有应用 VERSION 文件时按 v0.3.0 处理。升级会短暂停止控制台服务，保留接入配置和已有设备备注；已有官方 ID/中继服务不受影响。不同公钥的服务端仍需独立接入，避免混合设备历史。
+
+### 恢复与卸载
+
+先通过 backup 获取备份绝对路径，再使用 restore 恢复。只接受由 root 管理、无符号链接且权限受保护的备份目录；校验备份与当前服务端公钥一致，并在恢复前再备份当前控制台。恢复备注和历史，不恢复旧的在线缓存，不修改 OSS 原始数据库或密码。失败时尝试恢复原数据。
+
+~~~bash
+sudo python3 -m console.ops restore /var/lib/rustdesk-oss-console/backups/实际备份目录
+sudo python3 -m console.ops uninstall
+~~~
+
+卸载需要确认，先备份，再关闭并移除本控制台的 systemd 单元、应用及管理员密码。控制台数据保留在 /var/lib/rd-console-retired-* 的 root 私有归档内。原有 hbbs/hbbr、数据目录及密钥保持不变。卸载后的备份可在重新接入同公钥服务端后恢复。归档含设备信息，请妥善保管。
+
+### HTTPS 反向代理（可选）
+
+默认仍使用本机 HTTP 和 SSH 隧道。若已有 Nginx 和可信 HTTPS 证书，可以明确启用一个域名：
+
+~~~bash
+sudo python3 -m console.ops proxy panel.example.com
+~~~
+
+将输出的 Nginx 配置示例保存到自己的 http 配置上下文，替换证书路径，检查域名 DNS、防火墙、证书与现有虚拟主机冲突，运行 nginx -t 通过后再由管理员重载。代理必须覆盖 Host 与 X-Forwarded-Proto，后端保持 127.0.0.1；示例只监听 443 并设置 TLS、请求速率限制和请求大小限制。不要将本机 HTTP 后端直接开放公网。
+
+该命令不安装 Nginx、不申请证书、不更改防火墙。仅接受显式配置的 HTTPS 代理域名，仍需管理员认证，POST 继续校验 CSRF 和 Origin。关闭代理接入：
+
+~~~bash
+sudo python3 -m console.ops proxy off
+~~~
+
+反向代理本身的配置需管理员另行移除。本版本测试覆盖后端代理域名和协议验证；生产 HTTPS 证书与公网 Nginx 部署仍需实际验收。
 
 ## 📊 后台监控与管理接口
 
@@ -188,7 +220,7 @@ flowchart LR
 
 控制台历史记录的是后台轮询时的观察结果。无法仅凭 OSS 查询所有正在进行的 P2P 会话。
 
-本地 HTTP Basic 仅用于可信本地环境或 SSH 隧道，尚未实现公网 HTTPS 安全部署、生产身份管理或官方 Pro API。原生 hbbs 回环监听可能采用不同管理协议。已验证 Docker bridge 与 host 网络的非回环查询；原生二进制尚未实机验证。
+本地 HTTP Basic 仅用于可信本地环境、SSH 隧道或明确配置的同机 HTTPS 反向代理。尚未完成公网生产安全验收、生产身份管理或官方 Pro API。原生 hbbs 回环监听可能采用不同管理协议。已验证 Docker bridge 与 host 网络的非回环查询；原生二进制尚未实机验证。
 
 ## 🧪 测试
 
@@ -225,6 +257,6 @@ sudo python3 -m tests.integration_server
 
 ## 🧱 后续方向
 
-完成真实官方客户端安装到上线验收、更多部署模式、备份恢复与卸载、HTTPS 公网安全入口、故障回滚与规模压力测试、生产安全审查。其他工具可独立调用本项目，无需绑定特定部署器。Windows/macOS 自动部署、账号同步和完整 Pro 兼容 API 不属于当前版本。
+完成真实官方客户端安装到上线验收、更多部署模式、真实公网 HTTPS 验收、故障回滚与规模压力测试、生产安全审查。其他工具可独立调用本项目，无需绑定特定部署器。Windows/macOS 自动部署、账号同步和完整 Pro 兼容 API 不属于当前版本。
 
 协议依据：[RustDesk Server OSS](https://github.com/rustdesk/rustdesk-server) · [hbb_common](https://github.com/rustdesk/hbb_common)。独立实现只读查询，不包含上游二进制或 Pro 代码。

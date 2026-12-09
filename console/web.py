@@ -22,6 +22,7 @@ from .protocol import online
 from .enrollment import command
 from .state import State
 from .monitor import Monitor, MAX_DEVICES
+from .proxy import hostname
 
 CSS = """
 *{box-sizing:border-box}body{font:15px system-ui,sans-serif;margin:0;background:#f1f5f9;color:#172033}
@@ -94,7 +95,8 @@ def render(total, rows, page, has_profile, enrollment=None, csrf="", history=(),
 {setup}{history_html}<p class="note">开发预览 · 只读 OSS 数据库 · 不提供官方 Pro API · 不保存远控密码</p></main></body></html>"""
 
 
-def handler(database, hbbs_port, password, client_toml=None, state=None, snapshot_max_age=0, query_host="127.0.0.1", nat_port=None, monitored=False):
+def handler(database, hbbs_port, password, client_toml=None, state=None, snapshot_max_age=0, query_host="127.0.0.1", nat_port=None, monitored=False, proxy_host=None):
+    proxy_host=hostname(proxy_host) if proxy_host else None
     csrf = secrets.token_urlsafe(32)
     enrollment = command(client_toml) if client_toml and state else None
     expected = ("admin:" + password).encode()
@@ -128,9 +130,20 @@ def handler(database, hbbs_port, password, client_toml=None, state=None, snapsho
 
         def guard(self):
             port = self.server.server_port
-            if self.headers.get("Host") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
-                self.send(403, "拒绝非本地 Host")
+            hosts=self.headers.get_all("Host",[])
+            schemes=self.headers.get_all("X-Forwarded-Proto",[])
+            local=hosts in ([f"127.0.0.1:{port}"],[f"localhost:{port}"]) and not schemes
+            proxied=bool(proxy_host and hosts==[proxy_host] and schemes==["https"])
+            if self.client_address[0]!="127.0.0.1" or not (local or proxied):
+                self.send(403,"拒绝未授权的 Host 或代理协议")
                 return False
+            # No trust in forwarded client IP or arbitrary origins.
+            if self.command=="POST":
+                origins=self.headers.get_all("Origin",[])
+                expected_origin=("https://" if proxied else "http://")+hosts[0]
+                if origins and origins!=[expected_origin]:
+                    self.send(403,"拒绝跨站请求")
+                    return False
             if not self.authorized():
                 self.send(401, "需要管理员认证", extra=(("WWW-Authenticate", 'Basic realm="RustDesk OSS Console", charset="UTF-8"'),))
                 return False
@@ -247,6 +260,7 @@ def main():
     parser = argparse.ArgumentParser(description="RustDesk OSS Console · local preview")
     parser.add_argument("--db", required=True)
     parser.add_argument("--password-file")
+    parser.add_argument("--proxy-host",type=hostname)
     parser.add_argument("--snapshot-max-age", type=int, default=0)
     parser.add_argument("--state", default=str(Path.home()/".local/state/rustdesk-oss-console/state.sqlite3"))
     parser.add_argument("--hbbs-port", type=int, default=21116)
@@ -281,7 +295,7 @@ def main():
     monitor=Monitor(args.db,state,args.query_host,args.hbbs_port,args.nat_port,args.snapshot_max_age)
     # Invalidate observations from a previous process until this one scans.
     state.monitor_error("等待首次后台检查")
-    with HTTPServer(("127.0.0.1", args.port), handler(args.db, args.hbbs_port, password, client_toml, state, args.snapshot_max_age, args.query_host, args.nat_port, monitored=True)) as server:
+    with HTTPServer(("127.0.0.1", args.port), handler(args.db, args.hbbs_port, password, client_toml, state, args.snapshot_max_age, args.query_host, args.nat_port, monitored=True, proxy_host=args.proxy_host)) as server:
         monitor.start()
         try:
             print(f"本地控制台：http://127.0.0.1:{args.port}（用户名 admin）", flush=True)
