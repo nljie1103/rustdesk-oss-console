@@ -93,10 +93,10 @@ def run():
                             db.execute("INSERT INTO metadata VALUES('876543210','preserved','upgrade test')")
                         result=subprocess.run(["python3","-m","console.ops","upgrade"],check=True,capture_output=True,text=True,timeout=90)
                         assert "已升级" in result.stdout
-                        assert Path("/opt/rustdesk-oss-console/VERSION").read_text().strip()=="0.4.0"
+                        assert Path("/opt/rustdesk-oss-console/VERSION").read_text().strip()==Path("VERSION").read_text().strip()
                         with closing(sqlite3.connect("/var/lib/rustdesk-oss-console/state/state.sqlite3")) as db:
                             assert db.execute("SELECT name FROM metadata WHERE id='876543210'").fetchone()==("preserved",)
-                        print("PASS v0.3.0 → v0.4.0 in-place upgrade and metadata preservation",flush=True)
+                        print("PASS legacy in-place upgrade and metadata preservation",flush=True)
                     saved=json.loads(Path("/etc/rustdesk-oss-console/connection.json").read_text())
                     assert saved["db"]==c["db"]
                     ident="876543210"
@@ -144,7 +144,10 @@ def run():
 
                     assert subprocess.run(["runuser","-u","rdconsole","--","test","-r",str(directory/"id_ed25519")]).returncode!=0
                     def ops(*args,stdin=None):
-                        return subprocess.run(["python3","-m","console.ops",*args],input=stdin,text=True,capture_output=True,check=True,timeout=35).stdout
+                        result=subprocess.run(["python3","-m","console.ops",*args],input=stdin,text=True,capture_output=True,timeout=45)
+                        if result.returncode:
+                            raise AssertionError(f"maintenance {args[0]}: {result.stderr}")
+                        return result.stdout
                     assert "active" in ops("status")
                     target=Path(ops("backup").strip())
                     assert (target/"connection.json").exists() and (target/"state.sqlite3").exists()
@@ -168,9 +171,65 @@ def run():
                     ops("start")
                     with urllib.request.urlopen(req,timeout=5) as response:
                         assert response.status==200
+                    # Exercise new recovery and proxy settings using the real
+                    # local service. No external HTTPS listener is opened.
+                    import re
+                    from urllib.parse import urlencode
+                    def set_name(name):
+                        with urllib.request.urlopen(req,timeout=5) as response:
+                            html=response.read().decode()
+                        csrf=re.search(r'name="csrf" value="([^"]+)"',html).group(1)
+                        form=urlencode(dict(csrf=csrf,id=ident,name=name,note="integration")).encode()
+                        edit=urllib.request.Request(f"http://127.0.0.1:{web_port}/metadata",data=form,headers=req.headers)
+                        with urllib.request.urlopen(edit,timeout=5) as response:
+                            assert response.status==200
+                    deadline=time.monotonic()+15
+                    while time.monotonic()<deadline:
+                        with urllib.request.urlopen(req,timeout=5) as response:
+                            if ident in response.read().decode():break
+                        time.sleep(.5)
+                    else:raise AssertionError("monitor not ready")
+                    set_name("restore-original")
+                    snapshot=Path(ops("backup").strip())
+                    set_name("restore-modified")
+                    ops("restore",str(snapshot),"--yes")
+                    with closing(sqlite3.connect("/var/lib/rustdesk-oss-console/state/state.sqlite3")) as db:
+                        assert db.execute("SELECT name FROM metadata WHERE id=?",(ident,)).fetchone()==("restore-original",)
+                    snippet=ops("proxy","panel.example.com")
+                    assert "listen 443 ssl" in snippet
+                    proxied=urllib.request.Request(f"http://127.0.0.1:{web_port}/api/devices",headers={**req.headers,"Host":"panel.example.com","X-Forwarded-Proto":"https"})
+                    with urllib.request.urlopen(proxied,timeout=5) as response:
+                        assert response.status==200
+                    ops("reconnect","--hbbs",b,"--hbbr",r,"--id-server","next.example.com:34116","--relay-server","next.example.com:44317")
+                    with urllib.request.urlopen(proxied,timeout=5) as response:
+                        assert response.status==200
+                    ops("proxy","off")
+                    try:urllib.request.urlopen(proxied,timeout=5)
+                    except urllib.error.HTTPError as e:assert e.code==403
+                    else:raise AssertionError("disabled proxy accepted request")
+                    print("PASS actual systemd metadata restore, proxy enable/reconnect/disable",flush=True)
                     print("PASS console backup, same-key reconnect, password reset, stop/start",flush=True)
 
                     print("PASS systemd install, generic connection config, authenticated web, new device online, restart, non-root private key isolation",flush=True)
+                    # Only the freshly installed test console is uninstalled.
+                    existing_archives=set(Path("/var/lib").glob("rd-console-retired-*"))
+                    key_before=(directory/"id_ed25519.pub").read_bytes()
+                    ops("uninstall","--yes")
+                    installed=False
+                    archives=set(Path("/var/lib").glob("rd-console-retired-*"))-existing_archives
+                    assert len(archives)==1
+                    archive=archives.pop()
+                    assert archive.stat().st_mode & 0o777==0o700
+                    assert (archive/"connection.json").is_file()
+                    assert list((archive/"data/backups").glob("*/state.sqlite3"))
+                    assert all(not p.exists() for p in paths)
+                    assert (directory/"id_ed25519.pub").read_bytes()==key_before
+                    assert (directory/"db_v2.sqlite3").is_file()
+                    assert all(x["State"]["Running"] for x in json.loads(docker("inspect",b,r)))
+                    # Remove only the archive created by this disposable test.
+                    shutil.rmtree(archive)
+                    print("PASS uninstall preserves archive and original OSS server",flush=True)
+
                 finally:
                     if installed:
                         subprocess.run(["systemctl","disable","--now","rd-oss-console.service","rd-oss-console-export.timer"],check=False)
